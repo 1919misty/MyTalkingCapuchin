@@ -1,15 +1,8 @@
 // VoiceEchoController.cs
-// Put this on a GameObject that has (or will get) an AudioSource - e.g. the CAPUCHIN root.
-//
-// Flow:
-//   1. Listens on the microphone while you talk.
-//   2. When you stop (silence for silenceHoldSeconds), recording stops.
-//   3. The recording is first pitched DOWN by prePitchSemitones (default -3) by offline resampling.
-//   4. That clip is played back HIGH pitched (playbackPitchSemitones, default +12 = one octave up).
-//   5. While it plays, 'target' is scaled on Y between minScaleY and maxScaleY (1..2) from the loudness.
-//
-// iOS: the built-in Microphone API works on iOS; Unity adds NSMicrophoneUsageDescription automatically.
-//      The first StartRecording() call shows the system microphone permission prompt.
+// Hold-to-talk pitch shifter.
+//   - Hold the button  -> recording starts.
+//   - Let go           -> recording stops and plays back pitched UP by pitchUpSemitones,
+//                         with the SAME length (no speed change).
 
 using System.Collections;
 using UnityEngine;
@@ -20,20 +13,12 @@ public class VoiceEchoController : MonoBehaviour
     [Header("Recording")]
     public int sampleRate = 44100;
     public int maxRecordSeconds = 12;
-    [Tooltip("Automatically stop when the speaker goes quiet.")]
-    public bool autoStopOnSilence = true;
-    [Tooltip("Input level (dBFS) below which the mic counts as silent.")]
-    public float silenceThresholdDb = -40f;
-    [Tooltip("How long the speaker must stay quiet before recording stops.")]
-    public float silenceHoldSeconds = 0.8f;
-    [Tooltip("Never auto-stop before this much time has been recorded.")]
-    public float minRecordSeconds = 0.35f;
 
     [Header("Pitch")]
-    [Tooltip("Step 1: offline pitch shift of the recording in semitones (negative = lower).")]
-    [Range(-12f, 12f)] public float prePitchSemitones = -3f;
-    [Tooltip("Step 2: playback pitch in semitones above the pre-pitched clip. +12 = one octave up.")]
-    [Range(0f, 24f)] public float playbackPitchSemitones = 12f;
+    [Tooltip("Semitones up on release. 12 = one octave.")]
+    [Range(0f, 24f)] public float pitchUpSemitones = 12f;
+    [Tooltip("Grain size of the time-preserving pitch shifter (1024 - 4096).")]
+    public int grainSize = 2048;
 
     [Header("Loudness -> Scale Y")]
     [Tooltip("Object whose localScale.y follows the playback loudness.")]
@@ -46,27 +31,15 @@ public class VoiceEchoController : MonoBehaviour
     public float maxDb = -6f;
     public float scaleSmoothSpeed = 14f;
 
-    [Header("Flow")]
-    public bool recordOnStart = true;
-    [Tooltip("After the echo finishes, start listening again automatically.")]
-    public bool loopAfterPlayback = true;
-#if ENABLE_LEGACY_INPUT_MANAGER
-    [Tooltip("Optional desktop test key to force-stop the recording.")]
-    public KeyCode manualStopKey = KeyCode.Space;
-#endif
-
     AudioSource source;
     AudioClip rawClip;        // clip filled by Microphone.Start
-    AudioClip processedClip;  // pre-pitched clip that gets played
+    AudioClip processedClip;  // pitched clip that gets played
     float[] readBuffer;       // scratch buffer, size of rawClip
-    float[] pollBuffer;       // small scratch buffer for level polling
     readonly float[] outputBuffer = new float[256];
+    float[] hannWindow;
 
     bool isRecording;
-    bool hasPlayed;
-    int lastSample;
-    float lastPollTime;
-    float quietTime;
+    bool holdActive;
     float currentLoudness;
     Coroutine permissionRoutine;
 
@@ -81,16 +54,21 @@ public class VoiceEchoController : MonoBehaviour
         source.spatialBlend = 0f; // 2D voice
     }
 
-    void Start()
+    // ---------------- Button API ----------------
+    // UI Button -> Event Trigger:
+    //   Pointer Down  -> BeginHold
+    //   Pointer Up    -> EndHold
+    public void BeginHold()
     {
-        if (recordOnStart) StartRecording();
+        holdActive = true;
+        if (isRecording || IsPlaying) return;
+        StartRecording();
     }
 
-    // Call from a UI Button if you prefer manual control.
-    public void ToggleRecording()
+    public void EndHold()
     {
+        holdActive = false;
         if (isRecording) StopRecordingAndPlay();
-        else StartRecording();
     }
 
     public void StartRecording()
@@ -115,7 +93,9 @@ public class VoiceEchoController : MonoBehaviour
         yield return Application.RequestUserAuthorization(UserAuthorization.Microphone);
         permissionRoutine = null;
         if (Application.HasUserAuthorization(UserAuthorization.Microphone))
-            BeginRecording();
+        {
+            if (holdActive) BeginRecording(); // only if they are still holding the button
+        }
         else
             Debug.LogWarning("[VoiceEcho] Microphone permission denied.");
     }
@@ -137,9 +117,6 @@ public class VoiceEchoController : MonoBehaviour
         if (readBuffer == null || readBuffer.Length < need) readBuffer = new float[need];
 
         isRecording = true;
-        lastSample = 0;
-        lastPollTime = 0f;
-        quietTime = 0f;
     }
 
     public void StopRecordingAndPlay()
@@ -149,6 +126,8 @@ public class VoiceEchoController : MonoBehaviour
         int pos = Microphone.GetPosition(null);
         Microphone.End(null);
         isRecording = false;
+
+        if (rawClip == null) return;
 
         int channels = rawClip.channels;
         int frames = Mathf.Clamp(pos, 0, rawClip.samples);
@@ -163,73 +142,25 @@ public class VoiceEchoController : MonoBehaviour
         float[] data = new float[frames * channels];
         System.Array.Copy(readBuffer, 0, data, 0, data.Length);
 
-        // Step 1: pitch down offline (resample slower -> lower + longer).
-        processedClip = Resample(data, frames, channels, rawClip.frequency, prePitchSemitones, "VoicePrePitched");
+        // Pitch up, keep the length. No resampling, no speed change.
+        if (processedClip != null) Destroy(processedClip);
+        processedClip = PitchShiftKeepLength(data, frames, channels, rawClip.frequency, pitchUpSemitones, "VoicePitched");
 
-        // Step 2: play back high pitched.
         source.clip = processedClip;
-        source.pitch = Mathf.Pow(2f, playbackPitchSemitones / 12f);
+        source.pitch = 1f;   // important: no speed-up
         source.Play();
-        hasPlayed = true;
     }
 
     void Update()
     {
         if (isRecording)
         {
-#if ENABLE_LEGACY_INPUT_MANAGER
-            if (Input.GetKeyDown(manualStopKey)) { StopRecordingAndPlay(); return; }
-#endif
-            PollRecordingLevel();
+            if (rawClip != null && Microphone.GetPosition(null) >= rawClip.samples - 2)
+                StopRecordingAndPlay();
             return;
         }
 
-        if (source.isPlaying)
-        {
-            UpdateLoudnessScale(true);
-        }
-        else
-        {
-            UpdateLoudnessScale(false);
-            if (hasPlayed && loopAfterPlayback && processedClip != null && permissionRoutine == null)
-            {
-                hasPlayed = false;
-                StartRecording();
-            }
-        }
-    }
-
-    void PollRecordingLevel()
-    {
-        float now = Time.unscaledTime;
-        if (now - lastPollTime < 0.08f) return;
-        float dt = lastPollTime <= 0f ? 0.08f : now - lastPollTime;
-        lastPollTime = now;
-
-        int pos = Microphone.GetPosition(null);
-        if (pos < lastSample) lastSample = 0; // safety if position wraps
-        int newFrames = pos - lastSample;
-        if (newFrames <= 0) return;
-
-        int channels = rawClip.channels;
-        int need = newFrames * channels;
-        if (pollBuffer == null || pollBuffer.Length < need) pollBuffer = new float[need];
-        rawClip.GetData(pollBuffer, lastSample);
-        float sum = 0f;
-        for (int i = 0; i < need; i++) sum += pollBuffer[i] * pollBuffer[i];
-        float rms = Mathf.Sqrt(sum / Mathf.Max(1, need));
-        lastSample = pos;
-
-        float db = rms > 1e-6f ? 20f * Mathf.Log10(rms) : -120f;
-        float elapsed = (float)pos / Mathf.Max(1, rawClip.frequency);
-
-        if (db < silenceThresholdDb) quietTime += dt;
-        else quietTime = 0f;
-
-        if (autoStopOnSilence && elapsed >= minRecordSeconds && quietTime >= silenceHoldSeconds)
-            StopRecordingAndPlay();
-        else if (pos >= rawClip.samples - 2)
-            StopRecordingAndPlay(); // hit the max length
+        UpdateLoudnessScale(source.isPlaying);
     }
 
     void UpdateLoudnessScale(bool playing)
@@ -256,24 +187,57 @@ public class VoiceEchoController : MonoBehaviour
         }
     }
 
-    // Linear-interpolated resample. ratio > 1 reads faster (higher + shorter), ratio < 1 slower (lower + longer).
-    static AudioClip Resample(float[] data, int frames, int channels, int frequency, float semitones, string name)
+    // Overlap-add (Hann, 50% overlap) pitch shifter.
+    // Each grain is read faster (ratio > 1 = higher pitch) but grains are laid down at a
+    // fixed hop, so the total duration stays the same as the input.
+    AudioClip PitchShiftKeepLength(float[] data, int frames, int channels, int frequency, float semitones, string name)
     {
-        float ratio = Mathf.Pow(2f, semitones / 12f);
-        int outFrames = Mathf.Max(1, Mathf.CeilToInt(frames / ratio));
-        float[] outData = new float[outFrames * channels];
-
-        for (int i = 0; i < outFrames; i++)
+        if (Mathf.Abs(semitones) < 0.01f)
         {
-            float srcPos = i * ratio;
-            int i0 = Mathf.Min((int)srcPos, frames - 1);
-            int i1 = Mathf.Min(i0 + 1, frames - 1);
-            float t = Mathf.Clamp01(srcPos - i0);
-            for (int c = 0; c < channels; c++)
-                outData[i * channels + c] = Mathf.Lerp(data[i0 * channels + c], data[i1 * channels + c], t);
+            AudioClip same = AudioClip.Create(name, frames, channels, frequency, false);
+            same.SetData(data, 0);
+            return same;
         }
 
-        AudioClip clip = AudioClip.Create(name, outFrames, channels, frequency, false);
+        int grain = Mathf.Clamp(grainSize, 128, Mathf.Max(128, frames / 2));
+        grain -= grain % 2;
+        int hop = grain / 2;
+
+        if (hannWindow == null || hannWindow.Length != grain)
+        {
+            hannWindow = new float[grain];
+            for (int i = 0; i < grain; i++)
+                hannWindow[i] = 0.5f - 0.5f * Mathf.Cos(2f * Mathf.PI * i / grain);
+        }
+
+        float ratio = Mathf.Pow(2f, semitones / 12f);
+        float[] outData = new float[frames * channels];
+
+        for (int outStart = 0; outStart < frames; outStart += hop)
+        {
+            float inStart = outStart * ratio;
+            for (int k = 0; k < grain; k++)
+            {
+                int outIdx = outStart + k;
+                if (outIdx >= frames) break;
+
+                float srcPos = inStart + k * ratio;
+                if (srcPos >= frames - 1) break;
+
+                int i0 = (int)srcPos;
+                float t = srcPos - i0;
+                float w = hannWindow[k];
+
+                for (int c = 0; c < channels; c++)
+                {
+                    float a = data[i0 * channels + c];
+                    float b = data[(i0 + 1) * channels + c];
+                    outData[outIdx * channels + c] += Mathf.Lerp(a, b, t) * w;
+                }
+            }
+        }
+
+        AudioClip clip = AudioClip.Create(name, frames, channels, frequency, false);
         clip.SetData(outData, 0);
         return clip;
     }

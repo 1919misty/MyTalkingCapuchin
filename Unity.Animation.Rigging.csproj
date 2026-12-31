@@ -81,8 +81,8 @@
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationRig\Constraints\MultiPositionConstraint.cs" />
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationRig\Rig.cs" />
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationRig\Constraints\MultiReferentialConstraint.cs" />
-    <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\Effectors\RigEffectorData.cs" />
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationRig\WeightedTransformArray.cs" />
+    <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\Effectors\RigEffectorData.cs" />
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationJobs\IAnimationJobBinder.cs" />
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationRig\Constraints\DampedTransform.cs" />
     <Compile Include="Library\PackageCache\com.unity.animation.rigging@ae5f251e1ed4\Runtime\AnimationJobs\WeightedTransformArrayBinder.cs" />
